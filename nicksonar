@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+# nicksonar — sonar for nicknames: ping 480+ sites, map where a username exists.
+#
+# An OSINT username-search tool in the spirit of Sherlock/Maigret, rebuilt as
+# one zero-dependency file. It does NOT reinvent the site database: it reuses
+# the curated data.json from the Sherlock project (MIT), auto-downloaded and
+# cached, and also accepts any custom Sherlock-format database via --db.
+#
+# What the engine adds on top:
+#   - honest result classification: found / not found / invalid / ambiguous /
+#     error (403/429/5xx are never reported as "found")
+#   - --verify: re-checks every hit to fight false positives
+#   - --selftest: checks the database itself against each site's
+#     username_claimed (database rot detection)
+#   - JSON / CSV / Markdown dossier output with a sha256 of the database
+#     (evidence provenance)
+#   - --exclude-nsfw, --site filtering, timeouts, retries, concurrency
+#
+# For authorized OSINT research only: your own accounts, security
+# assessments, journalism, or with the subject's consent. It only requests
+# public profile pages — the same pages a browser would show.
+#
+# MIT licensed. Site database: https://github.com/sherlock-project (MIT).
+
+VERSION = "1.0.0"
+PROG = "nicksonar"
+
+import argparse
+import concurrent.futures
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+# ---------------------------------------------------------------------------
+# constants
+# ---------------------------------------------------------------------------
+
+DEFAULT_DB_URL = ("https://raw.githubusercontent.com/sherlock-project/"
+                  "sherlock/master/sherlock_project/resources/data.json")
+
+DEFAULT_UA = ("Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 "
+              "Firefox/130.0")
+
+BODY_CAP = 2 * 1024 * 1024          # read at most 2 MiB of any response
+DEFAULT_TIMEOUT = 8
+DEFAULT_CONCURRENCY = 40
+DEFAULT_RETRIES = 1
+
+EXIT_FOUND = 0
+EXIT_NOT_FOUND = 1
+EXIT_USAGE = 2
+
+FOUND, NOT_FOUND, INVALID, AMBIGUOUS, ERROR, UNVERIFIED = (
+    "found", "not_found", "invalid", "ambiguous", "error", "unverified")
+
+
+class SonarError(Exception):
+    """User-facing error."""
+
+
+# ---------------------------------------------------------------------------
+# colors / output
+# ---------------------------------------------------------------------------
+
+class Palette:
+    def __init__(self, enabled):
+        self.on = enabled
+
+    def _w(self, code, text):
+        return f"\033[{code}m{text}\033[0m" if self.on else text
+
+    def green(self, t): return self._w(32, t)
+    def red(self, t): return self._w(31, t)
+    def yellow(self, t): return self._w(33, t)
+    def dim(self, t): return self._w(2, t)
+    def bold(self, t): return self._w(1, t)
+    def cyan(self, t): return self._w(36, t)
+
+
+def _trunc(s, n):
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def human_bytes(n):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} GiB"
+
+
+# ---------------------------------------------------------------------------
+# database (Sherlock data.json format)
+# ---------------------------------------------------------------------------
+
+def default_db_path():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, PROG, "data.json")
+
+
+def db_url():
+    return os.environ.get(f"{PROG.upper()}_DB_URL", DEFAULT_DB_URL)
+
+
+def load_db(path):
+    """Load a Sherlock-format data.json. Returns (sites, warnings).
+
+    sites: {name: entry} — entries missing url/errorType or with an unknown
+    errorType are skipped and reported in warnings.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except OSError as e:
+        raise SonarError(f"cannot read database {path}: {e}")
+    except ValueError as e:
+        raise SonarError(f"database {path} is not valid JSON: {e}")
+
+    sites, warnings = {}, []
+    for name, entry in raw.items():
+        if not isinstance(entry, dict):
+            continue  # "$schema" and friends
+        if not entry.get("url"):
+            warnings.append(f"{name}: no url — skipped")
+            continue
+        if entry.get("errorType") not in ("message", "status_code", "response_url"):
+            warnings.append(f"{name}: unknown errorType {entry.get('errorType')!r} — skipped")
+            continue
+        sites[name] = entry
+    return sites, warnings
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def download_db(dest, url=None, timeout=30):
+    """Fetch the site database. Returns (status, body) via the injectable
+    _http layer, so tests never touch the network."""
+    status, text, _final, err = _http(url or db_url(), "GET",
+                                      {"User-Agent": f"{PROG}/{VERSION}"},
+                                      None, timeout)
+    if err is not None:
+        raise SonarError(f"cannot download the site database: {err}")
+    if status != 200:
+        raise SonarError(f"site database download failed: HTTP {status}")
+    try:
+        json.loads(text)
+    except ValueError:
+        raise SonarError("downloaded database is not valid JSON")
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    tmp = dest + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, dest)
+    return dest
+
+
+def resolve_db(args):
+    """--db wins; else the cache; else download on first run."""
+    if args.db:
+        return args.db, "custom"
+    path = default_db_path()
+    if os.path.exists(path):
+        return path, "cache"
+    print(f"{PROG}: first run — downloading the site database "
+          f"from the Sherlock project…", file=sys.stderr)
+    download_db(path)
+    return path, "downloaded"
+
+
+# ---------------------------------------------------------------------------
+# network layer (injectable for tests)
+# ---------------------------------------------------------------------------
+
+def _http(url, method, headers, data, timeout):
+    """One request -> (status, body_text, final_url, error).
+
+    error is None unless the request failed at the transport level
+    (DNS, connect, timeout). HTTP 4xx/5xx are NOT errors here.
+    """
+    req = urllib.request.Request(url, method=method, data=data, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(BODY_CAP).decode("utf-8", "replace")
+            return resp.status, body, resp.geturl(), None
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(BODY_CAP).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return e.code, body, getattr(e, "url", url), None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        reason = getattr(e, "reason", None) or e
+        return None, None, None, str(reason)
+
+
+# ---------------------------------------------------------------------------
+# engine
+# ---------------------------------------------------------------------------
+
+def subst_payload(payload, username):
+    """Recursively replace '{}' with the username in payload strings."""
+    if isinstance(payload, str):
+        return payload.replace("{}", username)
+    if isinstance(payload, dict):
+        return {k: subst_payload(v, username) for k, v in payload.items()}
+    if isinstance(payload, list):
+        return [subst_payload(v, username) for v in payload]
+    return payload
+
+
+def urls_equal(a, b):
+    """Loose URL equality for response_url checks."""
+    def norm(u):
+        u = (u or "").strip().lower()
+        u = re.sub(r"^https?://", "", u)
+        return u.rstrip("/") or "/"
+    return norm(a) == norm(b)
+
+
+def check_site(name, site, username, timeout=DEFAULT_TIMEOUT,
+               retries=DEFAULT_RETRIES, verify=False):
+    """Probe one site for one username -> result dict."""
+    started = time.monotonic()
+    result = {
+        "site": name,
+        "url": site["url"].replace("{}", urllib.parse.quote(username)),
+        "probe_url": None,
+        "status": ERROR,
+        "http_status": None,
+        "error": None,
+        "nsfw": bool(site.get("isNSFW")),
+        "verified": None,
+        "elapsed_ms": None,
+    }
+
+    # 1. username does not fit this site's format — no request at all
+    rx = site.get("regexCheck")
+    if rx:
+        try:
+            if not re.fullmatch(rx, username):
+                result["status"] = INVALID
+                result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+                return result
+        except re.error:
+            pass  # broken regex in the DB: fall through and just probe
+
+    # 2. build the request
+    probe = site.get("urlProbe") or site["url"]
+    probe = probe.replace("{}", urllib.parse.quote(username))
+    result["probe_url"] = probe
+    method = (site.get("request_method") or "GET").upper()
+    headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    headers.update(site.get("headers") or {})
+    data = None
+    if method == "POST":
+        payload = subst_payload(site.get("request_payload") or {}, username)
+        data = json.dumps(payload).encode()
+        headers.setdefault("Content-Type", "application/json")
+
+    # 3. fetch (transport-level retry only)
+    status, body, final_url, err = _http(probe, method, headers, data, timeout)
+    for _ in range(retries):
+        if err is None:
+            break
+        status, body, final_url, err = _http(probe, method, headers, data, timeout)
+    result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+
+    if err is not None:
+        result["error"] = _trunc(err, 160)
+        return result
+    result["http_status"] = status
+
+    # 4. classify
+    etype = site["errorType"]
+    not_found_code = site.get("errorCode", 404)
+
+    if etype == "status_code":
+        if status == 200:
+            result["status"] = FOUND
+        elif status == not_found_code or status == 404:
+            result["status"] = NOT_FOUND
+        else:
+            result["status"] = AMBIGUOUS
+            result["error"] = f"HTTP {status}"
+    elif etype == "message":
+        if status != 200:
+            if status == 404 or status == not_found_code:
+                result["status"] = NOT_FOUND
+            else:
+                result["status"] = AMBIGUOUS
+                result["error"] = f"HTTP {status}"
+        else:
+            msgs = site.get("errorMsg") or []
+            if isinstance(msgs, str):
+                msgs = [msgs]
+            if any(m in (body or "") for m in msgs):
+                result["status"] = NOT_FOUND
+            else:
+                result["status"] = FOUND
+    else:  # response_url
+        if status != 200:
+            if status == 404 or status == not_found_code:
+                result["status"] = NOT_FOUND
+            else:
+                result["status"] = AMBIGUOUS
+                result["error"] = f"HTTP {status}"
+        else:
+            error_url = site.get("errorUrl")
+            if error_url:
+                result["status"] = NOT_FOUND if urls_equal(final_url, error_url) else FOUND
+            else:
+                result["status"] = NOT_FOUND if not urls_equal(final_url, probe) else FOUND
+
+    # 5. optional verification pass for hits
+    if verify and result["status"] == FOUND:
+        second = check_site(name, site, username, timeout=timeout,
+                            retries=0, verify=False)
+        result["verified"] = second["status"] == FOUND
+        if not result["verified"]:
+            result["status"] = UNVERIFIED
+            result["error"] = (f"second check said "
+                               f"{second['status']}")
+    return result
+
+
+def select_sites(sites, args):
+    """Apply --site / --exclude-nsfw filters."""
+    if args.site:
+        wanted = {s.lower() for s in args.site}
+        sites = {k: v for k, v in sites.items() if k.lower() in wanted}
+    if args.exclude_nsfw:
+        sites = {k: v for k, v in sites.items() if not v.get("isNSFW")}
+    return sites
+
+
+def search_username(sites, username, args, progress=None):
+    """Probe every site for one username (concurrently)."""
+    results, done = [], threading.Event()
+
+    def work(item):
+        name, site = item
+        target = site.get("username_claimed") if getattr(args, "selftest", False) else username
+        return check_site(name, site, target,
+                          timeout=args.timeout, retries=args.retries,
+                          verify=args.verify)
+
+    items = list(sites.items())
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futures = {pool.submit(work, it): it for it in items}
+        for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+            try:
+                res = fut.result()
+            except Exception as e:  # engine bug guard — never crash the run
+                name = futures[fut][0]
+                res = {"site": name, "url": None, "probe_url": None,
+                       "status": ERROR, "http_status": None,
+                       "error": _trunc(str(e), 160), "nsfw": False,
+                       "verified": None, "elapsed_ms": None}
+            results.append(res)
+            if progress and not done.is_set():
+                progress(i, len(items), res)
+    done.set()
+    results.sort(key=lambda r: (r["status"] != FOUND, r["site"].lower()))
+    return results
+
+
+def summarize(results):
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return {"found": counts.get(FOUND, 0),
+            "not_found": counts.get(NOT_FOUND, 0),
+            "invalid": counts.get(INVALID, 0),
+            "ambiguous": counts.get(AMBIGUOUS, 0),
+            "unverified": counts.get(UNVERIFIED, 0),
+            "error": counts.get(ERROR, 0)}
+
+
+# ---------------------------------------------------------------------------
+# render / output
+# ---------------------------------------------------------------------------
+
+STATUS_ICON = {FOUND: "✓", NOT_FOUND: "✗", INVALID: "–", AMBIGUOUS: "?",
+               ERROR: "!", UNVERIFIED: "~"}
+STATUS_COLOR = {FOUND: "green", NOT_FOUND: "dim", INVALID: "dim",
+                AMBIGUOUS: "yellow", ERROR: "yellow", UNVERIFIED: "yellow"}
+
+
+def render_result_line(res, pal):
+    icon = STATUS_ICON.get(res["status"], "?")
+    icon = getattr(pal, STATUS_COLOR.get(res["status"], "yellow"))(icon)
+    line = f" {icon} {res['site']}"
+    if res["status"] in (FOUND, UNVERIFIED) and res.get("url"):
+        line += pal.dim(f" — {res['url']}")
+    elif res["status"] == AMBIGUOUS and res.get("error"):
+        line += pal.dim(f" ({res['error']})")
+    elif res["status"] == ERROR and res.get("error"):
+        line += pal.dim(f" ({res['error']})")
+    if res.get("nsfw"):
+        line += pal.dim(" [18+]")
+    return line
+
+
+def to_json(queries, db_path, sites_count, args, generated):
+    return json.dumps({
+        "tool": PROG, "version": VERSION,
+        "generated": generated,
+        "database": {"path": db_path, "sites": sites_count,
+                     "sha256": sha256_of(db_path),
+                     "source": "sherlock-project data.json (MIT)"},
+        "queries": queries,
+    }, ensure_ascii=False, indent=2)
+
+
+def to_csv(queries):
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["username", "site", "status", "url", "http_status", "error"])
+    for q in queries:
+        for r in q["results"]:
+            w.writerow([q["username"], r["site"], r["status"], r["url"],
+                        r["http_status"], r["error"]])
+    return buf.getvalue()
+
+
+def to_report(queries, db_path, sites_count, args, generated, elapsed):
+    lines = [
+        f"# {PROG} report",
+        "",
+        f"*generated:* {generated}  ",
+        f"*database:* {sites_count} sites · sha256 `{sha256_of(db_path) or 'n/a'}` (sherlock-project, MIT)  ",
+        f"*params:* timeout={args.timeout}s, concurrency={args.concurrency}, "
+        f"retries={args.retries}, verify={'on' if args.verify else 'off'}  ",
+        f"*elapsed:* {elapsed:.1f}s",
+        "",
+    ]
+    for q in queries:
+        s = q["summary"]
+        lines += [
+            f"## username: `{q['username']}`",
+            "",
+            f"**{s['found']} found** · {s['not_found']} not found · "
+            f"{s.get('invalid', 0)} invalid · {s.get('ambiguous', 0)} ambiguous · "
+            f"{s.get('unverified', 0)} unverified · {s.get('error', 0)} errors",
+            "",
+        ]
+        hits = [r for r in q["results"] if r["status"] in (FOUND, UNVERIFIED)]
+        if hits:
+            lines += ["| site | profile |", "|---|---|"]
+            for r in hits:
+                mark = "" if r["status"] == FOUND else " *(unverified)*"
+                lines.append(f"| {r['site']}{mark} | {r['url']} |")
+            lines.append("")
+        else:
+            lines.append("no profiles found")
+            lines.append("")
+    lines += ["---", f"Generated with {PROG} v{VERSION}. "
+             "For authorized OSINT research only.", ""]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+def cmd_search(args):
+    usernames = list(args.usernames)
+    if args.selftest and not usernames:
+        usernames = ["(selftest)"]
+    if not usernames:
+        raise SonarError("give at least one username to search")
+    db_path, db_source = resolve_db(args)
+    sites, warnings = load_db(db_path)
+    if not sites:
+        raise SonarError(f"database {db_path} contains no usable sites")
+    sites = select_sites(sites, args)
+    if not sites:
+        raise SonarError("site filters matched nothing")
+    for w in warnings:
+        print(f"{PROG}: db: {w}", file=sys.stderr)
+
+    pal = Palette(args.color and sys.stdout.isatty())
+    silent = args.json or args.csv  # machine modes: stdout stays pure
+
+    def say(text):
+        if not silent:
+            print(text)
+
+    say(pal.bold(f"{PROG} {VERSION} — {len(sites)} sites "
+                 f"({db_source} db) · timeout {args.timeout}s · "
+                 f"{args.concurrency} threads"))
+    say(pal.dim(f"db: {db_path}"))
+    say(pal.dim("for authorized OSINT research only"))
+    if args.selftest:
+        say(pal.dim("selftest mode: probing each site with username_claimed"))
+    say("")
+
+    queries, any_found = [], False
+    total_start = time.monotonic()
+    for username in usernames:
+        start = time.monotonic()
+        say(pal.bold(pal.cyan(f"▶ {username}")))
+        progress = _make_progress(args, pal)
+        results = search_username(sites, username, args, progress=progress)
+        if progress:
+            print(file=sys.stderr)  # finish the \r progress line
+
+        if args.found_only:
+            shown = [r for r in results if r["status"] in (FOUND, UNVERIFIED)]
+        elif args.verbose:
+            shown = results
+        else:
+            shown = [r for r in results
+                     if r["status"] in (FOUND, UNVERIFIED, AMBIGUOUS, ERROR)]
+        for res in shown:
+            say(render_result_line(res, pal))
+
+        s = summarize(results)
+        s["elapsed"] = round(time.monotonic() - start, 1)
+        found_now = s["found"] + s["unverified"]
+        any_found = any_found or found_now > 0
+        say(pal.dim(
+            f"  {found_now} found · {s['not_found']} not found · "
+            f"{s.get('invalid', 0)} invalid · {s.get('ambiguous', 0)} ambiguous · "
+            f"{s.get('error', 0)} errors — {s['elapsed']}s"))
+        say("")
+        queries.append({"username": username, "results": results, "summary": s})
+
+    elapsed = time.monotonic() - total_start
+    generated = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    if args.json:
+        _emit(to_json(queries, db_path, len(sites), args, generated), args.out)
+    if args.csv:
+        _emit(to_csv(queries), args.out_csv)
+    if args.report:
+        with open(args.report, "w", encoding="utf-8") as fh:
+            fh.write(to_report(queries, db_path, len(sites), args,
+                               generated, elapsed))
+        print(f"report written: {args.report}", file=sys.stderr)
+
+    return EXIT_FOUND if any_found else EXIT_NOT_FOUND
+
+
+def _emit(text, out):
+    if out:
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"written: {out}", file=sys.stderr)
+    else:
+        print(text)
+
+
+def _make_progress(args, pal):
+    """Live progress line on stderr (tty only)."""
+    if args.quiet or args.json or not sys.stderr.isatty():
+        return None
+    state = {"found": 0}
+
+    def progress(done, total, res):
+        if res["status"] in (FOUND, UNVERIFIED):
+            state["found"] += 1
+        sys.stderr.write(
+            f"\r  [{done}/{total}] found {state['found']} · last: "
+            f"{_trunc(res['site'], 28)}")
+        sys.stderr.flush()
+    return progress
+
+
+def cmd_update_db(args):
+    dest = args.db or default_db_path()
+    url = os.environ.get(f"{PROG.upper()}_DB_URL") or DEFAULT_DB_URL
+    download_db(dest, url)
+    sites, _ = load_db(dest)
+    print(f"database updated: {dest}")
+    print(f"sites: {len(sites)} · {human_bytes(os.path.getsize(dest))} · "
+          f"sha256: {sha256_of(dest)[:16]}…")
+    return EXIT_FOUND
+
+
+def cmd_list_sites(args):
+    db_path, _ = resolve_db(args)
+    sites, _ = load_db(db_path)
+    pal = Palette(args.color and sys.stdout.isatty())
+    print(f"{len(sites)} sites in {db_path}")
+    if args.verbose:
+        for name in sorted(sites):
+            tag = pal.red(" [18+]") if sites[name].get("isNSFW") else ""
+            print(f"  {name}{tag}")
+    return EXIT_FOUND
+
+
+def cmd_doctor(args):
+    ok = True
+
+    def line(label, value, good=True):
+        nonlocal ok
+        ok = ok and good
+        print(f"  {'✓' if good else '✗'} {label:<12} {value}")
+
+    print(f"{PROG} doctor")
+    line("python", sys.version.split()[0], sys.version_info >= (3, 9))
+    path = default_db_path()
+    if os.path.exists(path):
+        sites, _ = load_db(path)
+        age = time.time() - os.path.getmtime(path)
+        line("database", f"{len(sites)} sites, "
+             f"{int(age / 86400)}d old ({path})",
+             bool(sites) and age < 90 * 86400)
+    else:
+        line("database", "not downloaded yet (run: nicksonar --update-db)", True)
+    print()
+    print("verdict: " + ("ready" if ok else "fix the ✗ items above"))
+    return EXIT_FOUND if ok else EXIT_NOT_FOUND
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description=("Sonar for nicknames: ping 480+ sites and map where a "
+                     "username exists. Reuses the Sherlock project's site "
+                     "database (MIT). For authorized OSINT research only."),
+        epilog=("examples:\n"
+                "  nicksonar alice\n"
+                "  nicksonar alice --verify --found-only\n"
+                "  nicksonar alice --json --out alice.json\n"
+                "  nicksonar alice --report dossier.md\n"
+                "  nicksonar alice --site GitHub --site GitLab\n"
+                "  nicksonar --selftest --site GitHub\n"
+                "  nicksonar --update-db\n"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("usernames", nargs="*", help="username(s) to search")
+    parser.add_argument("--db", metavar="PATH", default=None,
+                        help="custom Sherlock-format data.json")
+    parser.add_argument("--site", action="append", metavar="NAME",
+                        help="check only this site (repeatable)")
+    parser.add_argument("--exclude-nsfw", action="store_true",
+                        help="skip sites flagged 18+ in the database")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                        help="per-request timeout in seconds (default 8)")
+    parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
+                        help="parallel requests (default 40)")
+    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES,
+                        help="transport-level retries (default 1)")
+    parser.add_argument("--verify", action="store_true",
+                        help="re-check every hit once to fight false positives")
+    parser.add_argument("--found-only", action="store_true",
+                        help="print only found profiles")
+    parser.add_argument("--verbose", action="store_true",
+                        help="also print every not-found site")
+    parser.add_argument("--quiet", action="store_true", help="no live progress")
+    parser.add_argument("--json", action="store_true", help="JSON output")
+    parser.add_argument("--csv", action="store_true", help="CSV output")
+    parser.add_argument("--out", metavar="FILE", default=None,
+                        help="save --json output to a file")
+    parser.add_argument("--out-csv", metavar="FILE", default=None,
+                        help="save --csv output to a file")
+    parser.add_argument("--report", metavar="FILE", default=None,
+                        help="write a Markdown dossier to FILE")
+    parser.add_argument("--selftest", action="store_true",
+                        help="probe every site with its username_claimed "
+                             "(database health check)")
+    parser.add_argument("--update-db", action="store_true",
+                        help="(re)download the site database and exit")
+    parser.add_argument("--list-sites", action="store_true",
+                        help="list sites in the database and exit")
+    parser.add_argument("--doctor", action="store_true",
+                        help="environment check and exit")
+    parser.add_argument("--version", action="version",
+                        version=f"{PROG} {VERSION}")
+    parser.add_argument("--color", dest="color", action="store_true",
+                        help="force colored output")
+    parser.add_argument("--no-color", dest="color", action="store_false",
+                        help="disable colored output")
+    parser.set_defaults(color=None)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    parser = build_parser()
+    if not argv:
+        parser.print_help()
+        return EXIT_USAGE
+    args = parser.parse_args(argv)
+
+    try:
+        if args.update_db:
+            return cmd_update_db(args)
+        if args.list_sites:
+            return cmd_list_sites(args)
+        if args.doctor:
+            return cmd_doctor(args)
+        return cmd_search(args)
+    except SonarError as e:
+        print(f"{PROG}: error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        print(f"\n{PROG}: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

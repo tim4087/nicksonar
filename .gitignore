@@ -1,0 +1,18 @@
+# python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+
+# local artifacts
+*.log
+*.tmp
+*.bak
+data.json
+
+# editors
+.idea/
+.vscode/
+*.swp
